@@ -1,0 +1,6 @@
+{
+  "name": "AcadMetrix — Multi-Institution B.Tech Admission & Analytics Platform",
+  "description": "Multi-tenant B.Tech engineering admissions, real-time departmental spreadsheet tracking, KEAM & PCM performance analytics, and administrative communication platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
