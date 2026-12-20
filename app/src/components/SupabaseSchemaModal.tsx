@@ -47,7 +47,7 @@ export const SupabaseSchemaModal: React.FC<SupabaseSchemaModalProps> = ({
                 Supabase PostgreSQL Schema, RLS Policies & Realtime Configuration
               </h2>
               <p className="text-xs text-slate-500">
-                Frontend currently runs with realistic in-memory sample data ready for Supabase database integration
+                Connected live to Supabase PostgreSQL ({import.meta.env.VITE_SUPABASE_URL}) with RLS, pgcrypto RPCs &amp; Realtime
               </p>
             </div>
           </div>
@@ -90,13 +90,12 @@ export const SupabaseSchemaModal: React.FC<SupabaseSchemaModalProps> = ({
         </div>
 
         <div className="overflow-y-auto p-6">
-          <div className="mb-4 rounded-md border border-amber-200 bg-amber-50/70 px-4 py-3 text-xs text-amber-900">
-            <strong>Demonstration Notice:</strong> In this stage, all changes operate on realistic
-            sample student data in the browser and are not permanently stored in a remote cloud
-            database yet. Run the SQL script below in your Supabase SQL Editor to provision the
-            tables, Row-Level Security policies (<code className="font-mono">institution_id</code>{' '}
-            isolation), <code className="font-mono">pgcrypto</code> password verification RPC, and{' '}
-            <code className="font-mono">supabase_realtime</code> publications.
+          <div className="mb-4 rounded-md border border-emerald-200 bg-emerald-50/70 px-4 py-3 text-xs text-emerald-950">
+            <strong>Live Supabase Connection Active:</strong> This workspace is provisioned and
+            connected to your Supabase PostgreSQL project (<code className="font-mono">myproject</code>
+            ), using Row-Level Security, <code className="font-mono">pgcrypto</code> bcrypt portal
+            credential RPCs, and <code className="font-mono">supabase_realtime</code> sync. Reference
+            SQL structure:
           </div>
 
           <pre className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950 p-4 font-mono text-xs leading-relaxed text-slate-100">

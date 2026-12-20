@@ -3,10 +3,9 @@ import { Building2, Check, KeyRound, Plus, ShieldCheck, X } from 'lucide-react';
 import {
   ALL_PORTALS,
   InstitutionWorkspace,
-  PortalCredential,
   PortalId,
 } from '../types/admission';
-import { hashPassword } from '../data/seedData';
+import type { CreateInstitutionPayload } from '../services/supabaseService';
 
 interface InstitutionSetupModalProps {
   isOpen: boolean;
@@ -14,10 +13,7 @@ interface InstitutionSetupModalProps {
   institutions: InstitutionWorkspace[];
   activeInstitutionId: string;
   onSelectInstitution: (institutionId: string) => void;
-  onCreateInstitution: (
-    newInst: InstitutionWorkspace,
-    populateSampleData: boolean
-  ) => void;
+  onCreateInstitution: (payload: CreateInstitutionPayload) => Promise<void>;
 }
 
 export const InstitutionSetupModal: React.FC<InstitutionSetupModalProps> = ({
@@ -48,6 +44,7 @@ export const InstitutionSetupModal: React.FC<InstitutionSetupModalProps> = ({
     return map;
   });
   const [error, setError] = useState('');
+  const [isCreating, setIsCreating] = useState(false);
 
   if (!isOpen) return null;
 
@@ -62,7 +59,7 @@ export const InstitutionSetupModal: React.FC<InstitutionSetupModalProps> = ({
     });
   };
 
-  const handleWizardSubmit = (e: React.FormEvent) => {
+  const handleWizardSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!collegeName.trim()) {
       setError('Please enter the College / Institution Name.');
@@ -80,30 +77,33 @@ export const InstitutionSetupModal: React.FC<InstitutionSetupModalProps> = ({
       }
     }
 
-    const now = new Date().toISOString();
-    const credentials = {} as Record<PortalId, PortalCredential>;
-    for (const p of ALL_PORTALS) {
-      credentials[p.id] = {
-        portalId: p.id,
-        username: customPortalCreds[p.id].username.trim(),
-        passwordHash: hashPassword(customPortalCreds[p.id].password.trim()),
-        lastChangedAt: now,
-      };
-    }
-
-    const newInst: InstitutionWorkspace = {
-      id: `inst-${Date.now()}`,
-      collegeName: collegeName.trim(),
-      collegeCode: collegeCode.trim().toUpperCase(),
-      city: city.trim() || 'Kerala, India',
-      activeSessionYear: sessionYear.trim() || '2026-27',
-      createdAt: now,
-      credentials,
-    };
-
-    onCreateInstitution(newInst, populateSample);
     setError('');
-    onClose();
+    setIsCreating(true);
+    try {
+      await onCreateInstitution({
+        collegeName: collegeName.trim(),
+        collegeCode: collegeCode.trim().toUpperCase(),
+        city: city.trim() || 'Kerala, India',
+        activeSessionYear: sessionYear.trim() || '2026-27',
+        credentials: ALL_PORTALS.map((p) => ({
+          portal: p.id,
+          username: customPortalCreds[p.id].username.trim(),
+          password: customPortalCreds[p.id].password.trim(),
+        })),
+        populateSampleData: populateSample,
+      });
+      setCollegeName('');
+      setCollegeCode('');
+      setCity('');
+      setMode('switch');
+      onClose();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Failed to create institution in Supabase.'
+      );
+    } finally {
+      setIsCreating(false);
+    }
   };
 
   return (
@@ -412,10 +412,11 @@ export const InstitutionSetupModal: React.FC<InstitutionSetupModalProps> = ({
                 </button>
                 <button
                   type="submit"
-                  className="flex items-center gap-1.5 rounded-md bg-[#1E3A8A] px-4 py-2 text-xs font-medium text-white hover:bg-blue-900"
+                  disabled={isCreating}
+                  className="flex items-center gap-1.5 rounded-md bg-[#1E3A8A] px-4 py-2 text-xs font-medium text-white hover:bg-blue-900 disabled:opacity-60"
                 >
                   <ShieldCheck className="h-4 w-4" />
-                  Initialize Institution & 9 Portals
+                  {isCreating ? 'Provisioning in Supabase...' : 'Initialize Institution & 9 Portals'}
                 </button>
               </div>
             </form>

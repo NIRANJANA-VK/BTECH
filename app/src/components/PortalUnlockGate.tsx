@@ -1,12 +1,16 @@
 import React, { useEffect, useState } from 'react';
 import { KeyRound, Lock, ShieldCheck, Unlock } from 'lucide-react';
 import { ALL_PORTALS, PortalCredential, PortalId } from '../types/admission';
-import { verifyPassword } from '../data/seedData';
 
 interface PortalUnlockGateProps {
   portalId: PortalId;
   credential: PortalCredential;
   collegeName: string;
+  onVerifyCredentials: (
+    portalId: PortalId,
+    username: string,
+    password: string
+  ) => Promise<boolean>;
   onUnlockSuccess: (portalId: PortalId) => void;
   onUnlockAllForDemo: () => void;
 }
@@ -15,12 +19,14 @@ export const PortalUnlockGate: React.FC<PortalUnlockGateProps> = ({
   portalId,
   credential,
   collegeName,
+  onVerifyCredentials,
   onUnlockSuccess,
   onUnlockAllForDemo,
 }) => {
   const [username, setUsername] = useState(credential.username);
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
+  const [isVerifying, setIsVerifying] = useState(false);
 
   // Keep username synced when user switches between EC, EEE, MECH, CE, CSE, CSDS, CSBS, ADMISSION, DASHBOARD
   useEffect(() => {
@@ -31,7 +37,7 @@ export const PortalUnlockGate: React.FC<PortalUnlockGateProps> = ({
 
   const portalMeta = ALL_PORTALS.find((p) => p.id === portalId);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
 
@@ -40,12 +46,19 @@ export const PortalUnlockGate: React.FC<PortalUnlockGateProps> = ({
       return;
     }
 
-    if (!verifyPassword(password, credential.passwordHash)) {
-      setError('Invalid portal password. Default password is Admin@2026.');
-      return;
+    setIsVerifying(true);
+    try {
+      const ok = await onVerifyCredentials(portalId, username.trim(), password);
+      if (!ok) {
+        setError('Invalid portal password. Default password is Admin@2026.');
+        return;
+      }
+      onUnlockSuccess(portalId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to verify credentials with Supabase.');
+    } finally {
+      setIsVerifying(false);
     }
-
-    onUnlockSuccess(portalId);
   };
 
   return (
@@ -114,10 +127,11 @@ export const PortalUnlockGate: React.FC<PortalUnlockGateProps> = ({
 
         <button
           type="submit"
-          className="flex w-full items-center justify-center gap-2 rounded-md bg-[#1E3A8A] px-4 py-2.5 text-xs font-semibold text-white hover:bg-blue-900"
+          disabled={isVerifying}
+          className="flex w-full items-center justify-center gap-2 rounded-md bg-[#1E3A8A] px-4 py-2.5 text-xs font-semibold text-white hover:bg-blue-900 disabled:opacity-60"
         >
           <Unlock className="h-4 w-4" />
-          Login to {portalId} Admin Portal
+          {isVerifying ? `Verifying ${portalId} Credentials...` : `Login to ${portalId} Admin Portal`}
         </button>
       </form>
 

@@ -1,13 +1,16 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   Archive,
   Database,
   EyeOff,
   KeyRound,
   LayoutDashboard,
+  Loader2,
   Lock,
   LogOut,
   Menu,
+  RefreshCw,
   Table2,
   Unlock,
   X,
@@ -25,15 +28,34 @@ import {
   StudentRecord,
 } from './types/admission';
 import {
-  INITIAL_INSTITUTIONS,
   clearAcademicDataForDepartment,
   fillSampleAcademicDataForDepartment,
-  generateInitialArchives,
-  generateInitialMessages,
-  generateSeedStudentsForInstitution,
 } from './data/seedData';
 import { filterStudentsByBranch } from './utils/analytics';
 import { exportToExcelWorkbook } from './utils/exportUtils';
+import { supabase } from './lib/supabaseClient';
+import {
+  CreateInstitutionPayload,
+  DbArchiveRow,
+  DbMessageRow,
+  DbStudentRow,
+  archiveAndStartNewSessionInDb,
+  batchUpsertStudentAcademicFields,
+  changePortalPassword,
+  createInstitutionWorkspace,
+  deleteStudentRecord,
+  fetchInstitutionData,
+  fetchInstitutionsWithCredentials,
+  insertAdminMessage,
+  insertStudentRecord,
+  mapArchiveRow,
+  mapMessageRow,
+  mapStudentRow,
+  markMessagesReadInDb,
+  restoreSampleStudentsInDb,
+  updateStudentRecord,
+  verifyPortalLogin,
+} from './services/supabaseService';
 import { InstitutionSetupModal } from './components/InstitutionSetupModal';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
 import { PortalUnlockGate } from './components/PortalUnlockGate';
@@ -45,51 +67,31 @@ import { MessagingDrawer } from './components/MessagingDrawer';
 import { ArchiveSessionModal } from './components/ArchiveSessionModal';
 import { SupabaseSchemaModal } from './components/SupabaseSchemaModal';
 
+const ACTIVE_INST_STORAGE_KEY = 'acadmetrix_active_institution_id';
+
 export default function App() {
-  // Multi-Institution Workspaces
-  const [institutions, setInstitutions] = useState<InstitutionWorkspace[]>(INITIAL_INSTITUTIONS);
-  const [activeInstitutionId, setActiveInstitutionId] = useState<string>(
-    INITIAL_INSTITUTIONS[0].id
-  );
+  // Multi-Institution Workspaces loaded from Supabase
+  const [institutions, setInstitutions] = useState<InstitutionWorkspace[]>([]);
+  const [activeInstitutionId, setActiveInstitutionId] = useState<string>('');
+  const [isBootstrapping, setIsBootstrapping] = useState<boolean>(true);
+  const [bootstrapError, setBootstrapError] = useState<string | null>(null);
+  const [isLoadingWorkspaceData, setIsLoadingWorkspaceData] = useState<boolean>(false);
+  const [syncStatus, setSyncStatus] = useState<'idle' | 'saving' | 'error'>('idle');
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [realtimeConnected, setRealtimeConnected] = useState<boolean>(false);
 
-  // Student Records scoped by institutionId (Academic fields start VACANT by default, only Sl. No, Name, Phone, NRI/Management synced from ADMISSION)
-  const [studentsByInst, setStudentsByInst] = useState<Record<string, StudentRecord[]>>(() => ({
-    [INITIAL_INSTITUTIONS[0].id]: generateSeedStudentsForInstitution(
-      INITIAL_INSTITUTIONS[0].id,
-      INITIAL_INSTITUTIONS[0].activeSessionYear,
-      true
-    ),
-    [INITIAL_INSTITUTIONS[1].id]: generateSeedStudentsForInstitution(
-      INITIAL_INSTITUTIONS[1].id,
-      INITIAL_INSTITUTIONS[1].activeSessionYear,
-      true
-    ),
-  }));
-
-  // Realtime Admin Messages scoped by institutionId
-  const [messagesByInst, setMessagesByInst] = useState<Record<string, AdminMessage[]>>(() => ({
-    [INITIAL_INSTITUTIONS[0].id]: generateInitialMessages(INITIAL_INSTITUTIONS[0].id),
-    [INITIAL_INSTITUTIONS[1].id]: generateInitialMessages(INITIAL_INSTITUTIONS[1].id),
-  }));
-
-  // Archived Academic Sessions scoped by institutionId
-  const [archivesByInst, setArchivesByInst] = useState<Record<string, ArchivedSession[]>>(() => ({
-    [INITIAL_INSTITUTIONS[0].id]: generateInitialArchives(INITIAL_INSTITUTIONS[0].id),
-    [INITIAL_INSTITUTIONS[1].id]: generateInitialArchives(INITIAL_INSTITUTIONS[1].id),
-  }));
+  // Student Records, Messages & Archives scoped by institutionId
+  const [studentsByInst, setStudentsByInst] = useState<Record<string, StudentRecord[]>>({});
+  const [messagesByInst, setMessagesByInst] = useState<Record<string, AdminMessage[]>>({});
+  const [archivesByInst, setArchivesByInst] = useState<Record<string, ArchivedSession[]>>({});
 
   // Currently selected Admin Portal (one of 9 portals: ADMISSION, CSE, CSDS, CSBS, CE, MECH, EC, EEE, DASHBOARD)
   const [activePortal, setActivePortal] = useState<PortalId>('ADMISSION');
 
-  // Portal Lock/Unlock State per institution:
-  // By default, ADMISSION is unlocked first so Central Admission is visible, while each of the 7 Department Portals
-  // (CSE, CSDS, CSBS, CE, MECH, EC, EEE) and DASHBOARD require their respective Admin to log in before entering/editing data.
+  // Portal Lock/Unlock State per institution (ADMISSION unlocked by default)
   const [unlockedPortalsByInst, setUnlockedPortalsByInst] = useState<
     Record<string, PortalId[]>
-  >(() => ({
-    [INITIAL_INSTITUTIONS[0].id]: ['ADMISSION'],
-    [INITIAL_INSTITUTIONS[1].id]: ['ADMISSION'],
-  }));
+  >({});
 
   // Read-only Archive Viewing Mode (null = live active session)
   const [activeArchiveViewId, setActiveArchiveViewId] = useState<string | null>(null);
@@ -115,6 +117,229 @@ export default function App() {
     students: [],
   });
 
+  // Debounce refs for smooth inline spreadsheet editing
+  const pendingTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const pendingPatchesRef = useRef<Map<string, Partial<StudentRecord>>>(new Map());
+
+  const flushPendingStudentUpdates = useCallback(async () => {
+    const entries = Array.from(pendingPatchesRef.current.entries());
+    for (const timer of pendingTimersRef.current.values()) {
+      clearTimeout(timer);
+    }
+    pendingTimersRef.current.clear();
+    pendingPatchesRef.current.clear();
+
+    if (entries.length === 0) return;
+
+    setSyncStatus('saving');
+    try {
+      await Promise.all(
+        entries.map(([studentId, patch]) => updateStudentRecord(studentId, patch))
+      );
+      setSyncStatus('idle');
+      setSyncError(null);
+    } catch (err) {
+      setSyncStatus('error');
+      setSyncError(err instanceof Error ? err.message : 'Failed to save student changes.');
+    }
+  }, []);
+
+  const loadInstitutions = useCallback(async () => {
+    setIsBootstrapping(true);
+    setBootstrapError(null);
+    try {
+      const list = await fetchInstitutionsWithCredentials();
+      setInstitutions(list);
+      setUnlockedPortalsByInst((prev) => {
+        const next = { ...prev };
+        for (const inst of list) {
+          if (!next[inst.id]) {
+            next[inst.id] = ['ADMISSION'];
+          }
+        }
+        return next;
+      });
+      if (list.length > 0) {
+        const savedId = window.localStorage.getItem(ACTIVE_INST_STORAGE_KEY);
+        const preferred = list.find((i) => i.id === savedId) || list[0];
+        setActiveInstitutionId((current) =>
+          current && list.some((i) => i.id === current) ? current : preferred.id
+        );
+      }
+    } catch (err) {
+      setBootstrapError(
+        err instanceof Error ? err.message : 'Could not connect to Supabase.'
+      );
+    } finally {
+      setIsBootstrapping(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadInstitutions();
+  }, [loadInstitutions]);
+
+  useEffect(() => {
+    if (!activeInstitutionId) return;
+    window.localStorage.setItem(ACTIVE_INST_STORAGE_KEY, activeInstitutionId);
+
+    let cancelled = false;
+    setIsLoadingWorkspaceData(true);
+
+    fetchInstitutionData(activeInstitutionId)
+      .then(({ students, messages, archives }) => {
+        if (cancelled) return;
+        setStudentsByInst((prev) => ({ ...prev, [activeInstitutionId]: students }));
+        setMessagesByInst((prev) => ({ ...prev, [activeInstitutionId]: messages }));
+        setArchivesByInst((prev) => ({ ...prev, [activeInstitutionId]: archives }));
+        setSyncError(null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setSyncStatus('error');
+        setSyncError(
+          err instanceof Error ? err.message : 'Failed to load institution records.'
+        );
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingWorkspaceData(false);
+      });
+
+    const channel = supabase
+      .channel(`acadmetrix-inst-${activeInstitutionId}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'student_records',
+          filter: `institution_id=eq.${activeInstitutionId}`,
+        },
+        (payload) => {
+          if (payload.eventType === 'INSERT') {
+            const mapped = mapStudentRow(payload.new as DbStudentRow);
+            setStudentsByInst((prev) => {
+              const current = prev[activeInstitutionId] || [];
+              if (current.some((s) => s.id === mapped.id)) return prev;
+              return { ...prev, [activeInstitutionId]: [mapped, ...current] };
+            });
+          } else if (payload.eventType === 'UPDATE') {
+            const mapped = mapStudentRow(payload.new as DbStudentRow);
+            if (pendingPatchesRef.current.has(mapped.id)) return;
+            setStudentsByInst((prev) => ({
+              ...prev,
+              [activeInstitutionId]: (prev[activeInstitutionId] || []).map((s) =>
+                s.id === mapped.id ? mapped : s
+              ),
+            }));
+          } else if (payload.eventType === 'DELETE') {
+            const deletedId = (payload.old as { id?: string }).id;
+            if (!deletedId) return;
+            setStudentsByInst((prev) => ({
+              ...prev,
+              [activeInstitutionId]: (prev[activeInstitutionId] || []).filter(
+                (s) => s.id !== deletedId
+              ),
+            }));
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'admin_messages',
+          filter: `institution_id=eq.${activeInstitutionId}`,
+        },
+        (payload) => {
+          if (payload.eventType === 'INSERT') {
+            const mapped = mapMessageRow(payload.new as DbMessageRow);
+            setMessagesByInst((prev) => {
+              const current = prev[activeInstitutionId] || [];
+              if (current.some((m) => m.id === mapped.id)) return prev;
+              return { ...prev, [activeInstitutionId]: [mapped, ...current] };
+            });
+          } else if (payload.eventType === 'UPDATE') {
+            const mapped = mapMessageRow(payload.new as DbMessageRow);
+            setMessagesByInst((prev) => ({
+              ...prev,
+              [activeInstitutionId]: (prev[activeInstitutionId] || []).map((m) =>
+                m.id === mapped.id ? mapped : m
+              ),
+            }));
+          } else if (payload.eventType === 'DELETE') {
+            const deletedId = (payload.old as { id?: string }).id;
+            if (!deletedId) return;
+            setMessagesByInst((prev) => ({
+              ...prev,
+              [activeInstitutionId]: (prev[activeInstitutionId] || []).filter(
+                (m) => m.id !== deletedId
+              ),
+            }));
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: 'INSERT',
+          schema: 'public',
+          table: 'archived_sessions',
+          filter: `institution_id=eq.${activeInstitutionId}`,
+        },
+        (payload) => {
+          const mapped = mapArchiveRow(payload.new as DbArchiveRow);
+          setArchivesByInst((prev) => {
+            const current = prev[activeInstitutionId] || [];
+            if (current.some((a) => a.id === mapped.id)) return prev;
+            return { ...prev, [activeInstitutionId]: [mapped, ...current] };
+          });
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: 'UPDATE',
+          schema: 'public',
+          table: 'institutions',
+          filter: `id=eq.${activeInstitutionId}`,
+        },
+        (payload) => {
+          const updated = payload.new as {
+            id: string;
+            college_name: string;
+            college_code: string;
+            city: string;
+            active_session_year: string;
+          };
+          setInstitutions((prev) =>
+            prev.map((inst) =>
+              inst.id === updated.id
+                ? {
+                    ...inst,
+                    collegeName: updated.college_name,
+                    collegeCode: updated.college_code,
+                    city: updated.city,
+                    activeSessionYear: updated.active_session_year,
+                  }
+                : inst
+            )
+          );
+        }
+      )
+      .subscribe((status) => {
+        setRealtimeConnected(status === 'SUBSCRIBED');
+      });
+
+    return () => {
+      cancelled = true;
+      setRealtimeConnected(false);
+      supabase.removeChannel(channel);
+      flushPendingStudentUpdates();
+    };
+  }, [activeInstitutionId, flushPendingStudentUpdates]);
+
   const activeInstitution = useMemo(
     () =>
       institutions.find((inst) => inst.id === activeInstitutionId) || institutions[0],
@@ -122,13 +347,13 @@ export default function App() {
   );
 
   const liveStudents = useMemo(
-    () => studentsByInst[activeInstitution.id] || [],
-    [studentsByInst, activeInstitution.id]
+    () => (activeInstitution ? studentsByInst[activeInstitution.id] || [] : []),
+    [studentsByInst, activeInstitution]
   );
 
   const currentArchives = useMemo(
-    () => archivesByInst[activeInstitution.id] || [],
-    [archivesByInst, activeInstitution.id]
+    () => (activeInstitution ? archivesByInst[activeInstitution.id] || [] : []),
+    [archivesByInst, activeInstitution]
   );
 
   const activeArchiveSession = useMemo(
@@ -141,13 +366,13 @@ export default function App() {
     : liveStudents;
 
   const currentMessages = useMemo(
-    () => messagesByInst[activeInstitution.id] || [],
-    [messagesByInst, activeInstitution.id]
+    () => (activeInstitution ? messagesByInst[activeInstitution.id] || [] : []),
+    [messagesByInst, activeInstitution]
   );
 
   const unlockedPortals = useMemo(
-    () => unlockedPortalsByInst[activeInstitution.id] || [],
-    [unlockedPortalsByInst, activeInstitution.id]
+    () => (activeInstitution ? unlockedPortalsByInst[activeInstitution.id] || ['ADMISSION'] : []),
+    [unlockedPortalsByInst, activeInstitution]
   );
 
   const isCurrentPortalUnlocked = unlockedPortals.includes(activePortal);
@@ -164,40 +389,57 @@ export default function App() {
   );
 
   // Handlers for Multi-Institution Management
-  const handleSelectInstitution = (institutionId: string) => {
+  const handleSelectInstitution = async (institutionId: string) => {
+    await flushPendingStudentUpdates();
     setActiveInstitutionId(institutionId);
     setActiveArchiveViewId(null);
   };
 
-  const handleCreateInstitution = (
-    newInst: InstitutionWorkspace,
-    populateSampleData: boolean
-  ) => {
-    setInstitutions((prev) => [...prev, newInst]);
-    setStudentsByInst((prev) => ({
-      ...prev,
-      [newInst.id]: populateSampleData
-        ? generateSeedStudentsForInstitution(newInst.id, newInst.activeSessionYear, true)
-        : [],
-    }));
-    setMessagesByInst((prev) => ({
-      ...prev,
-      [newInst.id]: generateInitialMessages(newInst.id),
-    }));
-    setArchivesByInst((prev) => ({
-      ...prev,
-      [newInst.id]: [],
-    }));
-    setUnlockedPortalsByInst((prev) => ({
-      ...prev,
-      [newInst.id]: ['ADMISSION'],
-    }));
-    setActiveInstitutionId(newInst.id);
-    setActiveArchiveViewId(null);
+  const handleCreateInstitution = async (payload: CreateInstitutionPayload) => {
+    await flushPendingStudentUpdates();
+    setSyncStatus('saving');
+    try {
+      const newInstitutionId = await createInstitutionWorkspace(payload);
+      const updatedList = await fetchInstitutionsWithCredentials();
+      setInstitutions(updatedList);
+      setUnlockedPortalsByInst((prev) => ({
+        ...prev,
+        [newInstitutionId]: ['ADMISSION'],
+      }));
+      setActiveInstitutionId(newInstitutionId);
+      setActiveArchiveViewId(null);
+      setSyncStatus('idle');
+      setSyncError(null);
+    } catch (err) {
+      setSyncStatus('error');
+      const msg = err instanceof Error ? err.message : 'Failed to create institution.';
+      setSyncError(msg);
+      throw err;
+    }
   };
 
   // Handlers for Portal Authentication & Password Management
-  const handleUpdatePassword = (portalId: PortalId, newPasswordHash: string) => {
+  const handleVerifyPortalCredentials = async (
+    portalId: PortalId,
+    username: string,
+    password: string
+  ): Promise<boolean> => {
+    if (!activeInstitution) return false;
+    return verifyPortalLogin(activeInstitution.id, portalId, username, password);
+  };
+
+  const handleUpdatePassword = async (
+    portalId: PortalId,
+    oldPassword: string,
+    newPassword: string
+  ) => {
+    if (!activeInstitution) return;
+    const updatedAt = await changePortalPassword(
+      activeInstitution.id,
+      portalId,
+      oldPassword,
+      newPassword
+    );
     setInstitutions((prev) =>
       prev.map((inst) => {
         if (inst.id !== activeInstitution.id) return inst;
@@ -207,8 +449,7 @@ export default function App() {
             ...inst.credentials,
             [portalId]: {
               ...inst.credentials[portalId],
-              passwordHash: newPasswordHash,
-              lastChangedAt: new Date().toISOString(),
+              lastChangedAt: updatedAt,
             },
           },
         };
@@ -217,8 +458,9 @@ export default function App() {
   };
 
   const handleUnlockPortal = (portalId: PortalId) => {
+    if (!activeInstitution) return;
     setUnlockedPortalsByInst((prev) => {
-      const current = prev[activeInstitution.id] || [];
+      const current = prev[activeInstitution.id] || ['ADMISSION'];
       if (current.includes(portalId)) return prev;
       return {
         ...prev,
@@ -228,6 +470,7 @@ export default function App() {
   };
 
   const handleLockCurrentPortal = () => {
+    if (!activeInstitution) return;
     setUnlockedPortalsByInst((prev) => {
       const current = prev[activeInstitution.id] || [];
       return {
@@ -238,6 +481,7 @@ export default function App() {
   };
 
   const handleUnlockAllForDemo = () => {
+    if (!activeInstitution) return;
     setUnlockedPortalsByInst((prev) => ({
       ...prev,
       [activeInstitution.id]: ALL_PORTALS.map((p) => p.id),
@@ -245,127 +489,220 @@ export default function App() {
   };
 
   // Handlers for Real-Time Synced Student Records (ADMISSION -> 7 Departments)
-  // CRITICAL: Only Sl. No, Name of Student, Phone Number, and Category (Merit/Management/NRI + Regular/WL)
-  // are auto-filled from ADMISSION. All other department columns remain VACANT (null / '') until entered by that Department's Admin!
-  const handleAddStudent = (
+  const handleAddStudent = async (
     department: DepartmentCode,
     listType: ListType,
     name: string,
     phone: string,
     category: AdmissionCategory
   ) => {
-    const newRecord: StudentRecord = {
-      id: `${activeInstitution.id}-stu-${Date.now()}`,
-      institutionId: activeInstitution.id,
-      sessionYear: activeInstitution.activeSessionYear,
-      department,
-      listType,
-      name,
-      phone,
-      category,
-      whatsappNo: '',
-      board: '',
-      physicsMarks: null,
-      chemistryMarks: null,
-      mathsMarks: null,
-      totalMarks: null,
-      isTotalManualOverride: false,
-      plusTwoPercent: null,
-      keamScore: null,
-      keamRank: null,
-      remarks: '',
-      updatedAt: new Date().toISOString(),
-    };
-
-    setStudentsByInst((prev) => ({
-      ...prev,
-      [activeInstitution.id]: [newRecord, ...(prev[activeInstitution.id] || [])],
-    }));
+    if (!activeInstitution) return;
+    setSyncStatus('saving');
+    try {
+      const created = await insertStudentRecord({
+        institutionId: activeInstitution.id,
+        sessionYear: activeInstitution.activeSessionYear,
+        department,
+        listType,
+        name,
+        phone,
+        category,
+      });
+      setStudentsByInst((prev) => {
+        const current = prev[activeInstitution.id] || [];
+        if (current.some((s) => s.id === created.id)) return prev;
+        return {
+          ...prev,
+          [activeInstitution.id]: [created, ...current],
+        };
+      });
+      setSyncStatus('idle');
+      setSyncError(null);
+    } catch (err) {
+      setSyncStatus('error');
+      setSyncError(err instanceof Error ? err.message : 'Failed to add student record.');
+    }
   };
 
   const handleUpdateStudentField = (
     studentId: string,
     updates: Partial<StudentRecord>
   ) => {
+    if (!activeInstitution) return;
+    const instId = activeInstitution.id;
+
+    // Optimistic local state update for responsive spreadsheet editing
     setStudentsByInst((prev) => ({
       ...prev,
-      [activeInstitution.id]: (prev[activeInstitution.id] || []).map((stu) =>
+      [instId]: (prev[instId] || []).map((stu) =>
         stu.id === studentId ? { ...stu, ...updates } : stu
       ),
     }));
+
+    // Merge patch and debounce write to Supabase
+    const prevPatch = pendingPatchesRef.current.get(studentId) || {};
+    pendingPatchesRef.current.set(studentId, { ...prevPatch, ...updates });
+
+    const existingTimer = pendingTimersRef.current.get(studentId);
+    if (existingTimer) clearTimeout(existingTimer);
+
+    const timer = setTimeout(async () => {
+      const patch = pendingPatchesRef.current.get(studentId);
+      pendingTimersRef.current.delete(studentId);
+      pendingPatchesRef.current.delete(studentId);
+      if (!patch) return;
+
+      setSyncStatus('saving');
+      try {
+        await updateStudentRecord(studentId, patch);
+        setSyncStatus('idle');
+        setSyncError(null);
+      } catch (err) {
+        setSyncStatus('error');
+        setSyncError(
+          err instanceof Error ? err.message : 'Failed to save student changes.'
+        );
+      }
+    }, 350);
+
+    pendingTimersRef.current.set(studentId, timer);
   };
 
-  const handleDeleteStudent = (studentId: string) => {
+  const handleDeleteStudent = async (studentId: string) => {
+    if (!activeInstitution) return;
+    const instId = activeInstitution.id;
+
+    const existingTimer = pendingTimersRef.current.get(studentId);
+    if (existingTimer) clearTimeout(existingTimer);
+    pendingTimersRef.current.delete(studentId);
+    pendingPatchesRef.current.delete(studentId);
+
+    const previous = studentsByInst[instId] || [];
     setStudentsByInst((prev) => ({
       ...prev,
-      [activeInstitution.id]: (prev[activeInstitution.id] || []).filter(
-        (stu) => stu.id !== studentId
-      ),
+      [instId]: previous.filter((stu) => stu.id !== studentId),
     }));
+
+    setSyncStatus('saving');
+    try {
+      await deleteStudentRecord(studentId);
+      setSyncStatus('idle');
+      setSyncError(null);
+    } catch (err) {
+      setStudentsByInst((prev) => ({ ...prev, [instId]: previous }));
+      setSyncStatus('error');
+      setSyncError(err instanceof Error ? err.message : 'Failed to delete student.');
+    }
   };
 
-  const handleFillSampleAcademicMarksForBranch = (department: DepartmentCode) => {
-    setStudentsByInst((prev) => ({
-      ...prev,
-      [activeInstitution.id]: fillSampleAcademicDataForDepartment(
-        prev[activeInstitution.id] || [],
-        department
-      ),
-    }));
+  const handleFillSampleAcademicMarksForBranch = async (department: DepartmentCode) => {
+    if (!activeInstitution) return;
+    await flushPendingStudentUpdates();
+    const instId = activeInstitution.id;
+    const current = studentsByInst[instId] || [];
+    const updatedAll = fillSampleAcademicDataForDepartment(current, department);
+    const branchUpdated = updatedAll.filter((s) => s.department === department);
+
+    setStudentsByInst((prev) => ({ ...prev, [instId]: updatedAll }));
+    setSyncStatus('saving');
+    try {
+      await batchUpsertStudentAcademicFields(branchUpdated);
+      setSyncStatus('idle');
+      setSyncError(null);
+    } catch (err) {
+      setStudentsByInst((prev) => ({ ...prev, [instId]: current }));
+      setSyncStatus('error');
+      setSyncError(
+        err instanceof Error ? err.message : 'Failed to fill sample academic marks.'
+      );
+    }
   };
 
-  const handleClearAcademicMarksForBranch = (department: DepartmentCode) => {
-    setStudentsByInst((prev) => ({
-      ...prev,
-      [activeInstitution.id]: clearAcademicDataForDepartment(
-        prev[activeInstitution.id] || [],
-        department
-      ),
-    }));
+  const handleClearAcademicMarksForBranch = async (department: DepartmentCode) => {
+    if (!activeInstitution) return;
+    await flushPendingStudentUpdates();
+    const instId = activeInstitution.id;
+    const current = studentsByInst[instId] || [];
+    const updatedAll = clearAcademicDataForDepartment(current, department);
+    const branchUpdated = updatedAll.filter((s) => s.department === department);
+
+    setStudentsByInst((prev) => ({ ...prev, [instId]: updatedAll }));
+    setSyncStatus('saving');
+    try {
+      await batchUpsertStudentAcademicFields(branchUpdated);
+      setSyncStatus('idle');
+      setSyncError(null);
+    } catch (err) {
+      setStudentsByInst((prev) => ({ ...prev, [instId]: current }));
+      setSyncStatus('error');
+      setSyncError(
+        err instanceof Error ? err.message : 'Failed to clear academic marks.'
+      );
+    }
   };
 
   // Handlers for Internal Admin Messaging
-  const handleSendMessage = (
+  const handleSendMessage = async (
     senderPortal: PortalId,
     recipientPortal: PortalId | 'ALL',
     subject: string,
     body: string,
     priority: 'Normal' | 'Urgent'
   ) => {
-    const newMsg: AdminMessage = {
-      id: `${activeInstitution.id}-msg-${Date.now()}`,
-      institutionId: activeInstitution.id,
-      senderPortal,
-      recipientPortal,
-      subject,
-      body,
-      priority,
-      createdAt: new Date().toISOString(),
-      readBy: [senderPortal],
-    };
-
-    setMessagesByInst((prev) => ({
-      ...prev,
-      [activeInstitution.id]: [newMsg, ...(prev[activeInstitution.id] || [])],
-    }));
+    if (!activeInstitution) return;
+    const instId = activeInstitution.id;
+    setSyncStatus('saving');
+    try {
+      const created = await insertAdminMessage({
+        institutionId: instId,
+        senderPortal,
+        recipientPortal,
+        subject,
+        body,
+        priority,
+      });
+      setMessagesByInst((prev) => {
+        const current = prev[instId] || [];
+        if (current.some((m) => m.id === created.id)) return prev;
+        return { ...prev, [instId]: [created, ...current] };
+      });
+      setSyncStatus('idle');
+      setSyncError(null);
+    } catch (err) {
+      setSyncStatus('error');
+      setSyncError(err instanceof Error ? err.message : 'Failed to send message.');
+    }
   };
 
-  const handleMarkAllReadForPortal = (portal: PortalId) => {
+  const handleMarkAllReadForPortal = async (portal: PortalId) => {
+    if (!activeInstitution) return;
+    const instId = activeInstitution.id;
+    const current = messagesByInst[instId] || [];
     setMessagesByInst((prev) => ({
       ...prev,
-      [activeInstitution.id]: (prev[activeInstitution.id] || []).map((m) =>
+      [instId]: current.map((m) =>
         m.readBy.includes(portal) ? m : { ...m, readBy: [...m.readBy, portal] }
       ),
     }));
+
+    try {
+      await markMessagesReadInDb(current, portal);
+    } catch (err) {
+      setSyncStatus('error');
+      setSyncError(err instanceof Error ? err.message : 'Failed to update read status.');
+    }
   };
 
   // Handlers for Archive & Start New Session
-  const handleArchiveAndStartNewSession = (
+  const handleArchiveAndStartNewSession = async (
     archiveLabel: string,
     nextSessionYear: string,
     notes: string,
     autoDownloadBackup: boolean
   ) => {
+    if (!activeInstitution) return;
+    await flushPendingStudentUpdates();
+
     if (autoDownloadBackup && liveStudents.length > 0) {
       exportToExcelWorkbook(
         activeInstitution,
@@ -375,47 +712,72 @@ export default function App() {
       );
     }
 
-    const newArchive: ArchivedSession = {
-      id: `${activeInstitution.id}-arch-${Date.now()}`,
-      institutionId: activeInstitution.id,
-      sessionYear: archiveLabel,
-      archivedAt: new Date().toISOString(),
-      archivedBy: activePortal,
-      notes,
-      students: liveStudents,
-    };
+    setSyncStatus('saving');
+    try {
+      const createdArchive = await archiveAndStartNewSessionInDb({
+        institutionId: activeInstitution.id,
+        archiveLabel,
+        nextSessionYear,
+        archivedBy: activePortal,
+        notes,
+        students: liveStudents,
+      });
 
-    setArchivesByInst((prev) => ({
-      ...prev,
-      [activeInstitution.id]: [newArchive, ...(prev[activeInstitution.id] || [])],
-    }));
+      setArchivesByInst((prev) => {
+        const current = prev[activeInstitution.id] || [];
+        if (current.some((a) => a.id === createdArchive.id)) return prev;
+        return {
+          ...prev,
+          [activeInstitution.id]: [createdArchive, ...current],
+        };
+      });
 
-    setStudentsByInst((prev) => ({
-      ...prev,
-      [activeInstitution.id]: [],
-    }));
+      setStudentsByInst((prev) => ({
+        ...prev,
+        [activeInstitution.id]: [],
+      }));
 
-    setInstitutions((prev) =>
-      prev.map((inst) =>
-        inst.id === activeInstitution.id
-          ? { ...inst, activeSessionYear: nextSessionYear }
-          : inst
-      )
-    );
+      setInstitutions((prev) =>
+        prev.map((inst) =>
+          inst.id === activeInstitution.id
+            ? { ...inst, activeSessionYear: nextSessionYear }
+            : inst
+        )
+      );
 
-    setActiveArchiveViewId(null);
+      setActiveArchiveViewId(null);
+      setSyncStatus('idle');
+      setSyncError(null);
+    } catch (err) {
+      setSyncStatus('error');
+      setSyncError(
+        err instanceof Error ? err.message : 'Failed to archive academic session.'
+      );
+    }
   };
 
-  const handleRestoreDemoSampleData = () => {
-    setStudentsByInst((prev) => ({
-      ...prev,
-      [activeInstitution.id]: generateSeedStudentsForInstitution(
+  const handleRestoreDemoSampleData = async () => {
+    if (!activeInstitution) return;
+    await flushPendingStudentUpdates();
+    setSyncStatus('saving');
+    try {
+      const restored = await restoreSampleStudentsInDb(
         activeInstitution.id,
-        activeInstitution.activeSessionYear,
-        true
-      ),
-    }));
-    setActiveArchiveViewId(null);
+        activeInstitution.activeSessionYear
+      );
+      setStudentsByInst((prev) => ({
+        ...prev,
+        [activeInstitution.id]: restored,
+      }));
+      setActiveArchiveViewId(null);
+      setSyncStatus('idle');
+      setSyncError(null);
+    } catch (err) {
+      setSyncStatus('error');
+      setSyncError(
+        err instanceof Error ? err.message : 'Failed to restore sample dataset.'
+      );
+    }
   };
 
   const openDrillDown = (title: string, subtitle: string, students: StudentRecord[]) => {
@@ -426,6 +788,44 @@ export default function App() {
       students,
     });
   };
+
+  if (isBootstrapping) {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center bg-[#F8FAFC] p-6 text-slate-800">
+        <Loader2 className="h-8 w-8 animate-spin text-[#1E3A8A]" />
+        <p className="mt-3 font-display text-sm font-semibold">
+          Connecting to Supabase PostgreSQL Workspace...
+        </p>
+        <p className="mt-1 text-xs text-slate-500">
+          Loading institutions, portal credentials, and Realtime sync channels
+        </p>
+      </div>
+    );
+  }
+
+  if (bootstrapError || !activeInstitution) {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center bg-[#F8FAFC] p-6 text-slate-800">
+        <div className="max-w-md rounded-lg border border-red-200 bg-white p-6 text-center shadow-xs">
+          <AlertCircle className="mx-auto h-8 w-8 text-red-600" />
+          <h1 className="mt-3 font-display text-base font-bold text-slate-900">
+            Supabase Connection Error
+          </h1>
+          <p className="mt-1.5 text-xs text-slate-600">
+            {bootstrapError || 'No institutions found in the Supabase database.'}
+          </p>
+          <button
+            type="button"
+            onClick={loadInstitutions}
+            className="mt-4 inline-flex items-center gap-1.5 rounded-md bg-[#1E3A8A] px-4 py-2 text-xs font-semibold text-white hover:bg-blue-900"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Retry Connection
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="flex min-h-screen flex-col bg-[#F8FAFC] text-[#0F172A]">
@@ -711,17 +1111,69 @@ export default function App() {
               })}
             </div>
 
-            {isCurrentPortalUnlocked && (
+            <div className="flex items-center gap-2">
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[11px] font-medium ${
+                  syncStatus === 'error'
+                    ? 'border-red-200 bg-red-50 text-red-700'
+                    : syncStatus === 'saving' || isLoadingWorkspaceData
+                    ? 'border-amber-200 bg-amber-50 text-amber-800'
+                    : realtimeConnected
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                    : 'border-slate-200 bg-slate-50 text-slate-600'
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    syncStatus === 'error'
+                      ? 'bg-red-600'
+                      : syncStatus === 'saving' || isLoadingWorkspaceData
+                      ? 'animate-pulse bg-amber-500'
+                      : realtimeConnected
+                      ? 'bg-emerald-500'
+                      : 'bg-slate-400'
+                  }`}
+                />
+                {syncStatus === 'saving'
+                  ? 'Saving to Supabase...'
+                  : isLoadingWorkspaceData
+                  ? 'Loading workspace...'
+                  : realtimeConnected
+                  ? 'Supabase Realtime Live'
+                  : 'Supabase Connected'}
+              </span>
+
+              {isCurrentPortalUnlocked && (
+                <button
+                  type="button"
+                  onClick={handleLockCurrentPortal}
+                  className="flex items-center gap-1 rounded border border-red-200 bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-100 whitespace-nowrap shrink-0"
+                >
+                  <LogOut className="h-3 w-3" />
+                  <span>Lock / Logout {activePortal}</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Sync Error Banner */}
+          {syncError && (
+            <div className="mb-4 flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-800">
+              <div className="flex items-center gap-2">
+                <AlertCircle className="h-4 w-4 shrink-0 text-red-600" />
+                <span>
+                  <strong>Supabase Sync Error:</strong> {syncError}
+                </span>
+              </div>
               <button
                 type="button"
-                onClick={handleLockCurrentPortal}
-                className="flex items-center gap-1 rounded border border-red-200 bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-100 whitespace-nowrap shrink-0"
+                onClick={() => setSyncError(null)}
+                className="rounded px-2 py-0.5 font-semibold text-red-700 hover:bg-red-100"
               >
-                <LogOut className="h-3 w-3" />
-                <span>Lock / Logout {activePortal}</span>
+                Dismiss
               </button>
-            )}
-          </div>
+            </div>
+          )}
 
           {/* Read-Only Archive Viewing Banner */}
           {activeArchiveSession && (
@@ -751,6 +1203,7 @@ export default function App() {
               portalId={activePortal}
               credential={activeInstitution.credentials[activePortal]}
               collegeName={activeInstitution.collegeName}
+              onVerifyCredentials={handleVerifyPortalCredentials}
               onUnlockSuccess={handleUnlockPortal}
               onUnlockAllForDemo={handleUnlockAllForDemo}
             />
@@ -794,13 +1247,13 @@ export default function App() {
             />
           )}
 
-          {/* Footer with Explicit Sample Data & Supabase Integration Readiness Note */}
+          {/* Footer with Live Supabase PostgreSQL & Realtime Connection Status */}
           <footer className="mt-12 flex flex-wrap items-center justify-between gap-4 border-t border-slate-200 pt-5 text-xs text-slate-500">
             <div>
               <span>AcadMetrix Multi-Institution B.Tech Admission &amp; Analytics Platform</span>
               <span className="mx-2">·</span>
               <span>
-                Frontend Demonstration Mode: Using sample student data (ready for Supabase PostgreSQL &amp; RLS connection)
+                Connected to Supabase PostgreSQL ({activeInstitution.collegeCode}) with RLS &amp; Realtime Sync
               </span>
             </div>
             <div className="flex items-center gap-4">
